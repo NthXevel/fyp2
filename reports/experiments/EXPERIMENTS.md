@@ -118,3 +118,55 @@ above 0.52; (2) after-cost (0.25 %) Sharpe above both buy & hold and random timi
    expected gain per trade is several times the cost. Logistic regression as the main model.
 2. **A′ — a real volatility target:** fixed annual-volatility target (e.g. 40 %) instead of the long-run median,
    with a minimum hold period to keep turnover low.
+
+---
+
+## B′ — daily, low-frequency direction model  *(pre-registered 2026-12-10, before running)*
+
+**Hypothesis.** B found a small real direction signal that was ~10× too small for costs. Using daily
+bars, a 10-day horizon (barriers ≈ ±1 daily-σ·√10, roughly ±8–10 % for BTC, about 15× the round-trip
+cost) and only the most confident signals should make the expected gain per trade exceed costs.
+
+**Data.** 15m Binance bars resampled to UTC days, 6 pairs, 2019 →.
+
+**Features** (15, backward-looking): returns over 1/5/20/60 days divided by 60-day volatility;
+volatility over 10 and 60 days and their ratio; distance from EMA-20 and EMA-60 (in 60-day σ units);
+RSI-14; taker-buy ratio, its 5-day mean and 60-day z-score; log-volume 60-day z-score; day of week.
+
+**Label.** Triple barrier: σ = std of daily log returns over 60 days, H = 10 days, barriers ±1·σ·√H,
+first touch checked on 15m highs/lows; timeouts / double touches excluded. Embargo 20 days.
+
+**Model.** **Logistic regression is the main model** (B: more stable than XGBoost). XGBoost (Optuna, 30
+trials, pre-2021 data only) is reported as secondary. Yearly walk-forward retraining as before.
+
+**Trading (BTC).** Enter at the next day's open when the model's probability is at or above the
+**80th percentile of its own out-of-sample predictions over the previous 365 days** (past only; first 60
+days of 2021: no trades). Exits: upper barrier, lower barrier (SL first if both in a bar), or 10 days.
+95 % position. Compared with buy & hold and random entries (same rate, same exits, 20 seeds).
+
+**Success criteria (dev 2021–2025, logistic regression):** (1) BTC direction AUC ≥ 0.55 on average;
+(2) after-cost (0.25 % taker) Sharpe above buy & hold **and** above random entries; (3) block-bootstrap
+90 % CI of the daily Sharpe difference vs buy & hold above 0.
+
+---
+
+## A′ — fixed volatility target with low turnover  *(pre-registered 2026-12-10, before running)*
+
+**Hypothesis.** A barely de-risked because its target was the long-run median. A fixed target of
+**40 % annualised volatility** (BTC typically runs at 50–70 %) should cut exposure meaningfully in
+turbulent periods; a minimum holding period keeps costs low.
+
+**Design** (BTC/USD, daily decisions at 00:00 UTC, long-only, no leverage):
+- `w = min(1, 0.40 / σ̂)` where σ̂ is a forecast of annualised volatility known at the close of day d:
+  - **A′1 – trailing:** std of 15m log returns over the last 7 days, annualised (√(96·365)).
+  - **A′2 – model-enhanced:** OLS forecast of the next 7 days' realised volatility from
+    log(trailing σ) and log(daily mean E0 `prob_up`), fitted on past data only (expanding window,
+    refitted every 30 days, only on days whose 7-day outcome is already known); A′1 is used until
+    90 days of training pairs exist.
+- Rebalance only if `|Δw| ≥ 0.20` **and** at least 7 days since the last rebalance.
+- Costs 0.25 % + 6 bps per side on traded notional.
+- **Controls:** buy & hold; constant exposure equal to A′1's average dev-period weight.
+
+**Success criteria (dev 2021–2025):** (1) A′1 Sharpe above constant exposure with the 90 % block-bootstrap
+CI of the difference above 0; (2) A′1 max drawdown at least 10 percentage points smaller than buy & hold.
+Secondary: A′2 − A′1 Sharpe difference with CI above 0 would mean the model adds value.
