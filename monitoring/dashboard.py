@@ -17,8 +17,8 @@ from streamlit_autorefresh import st_autorefresh
 from config.settings import (
     STOCK_SYMBOL, CONFIDENCE_THRESHOLD,
     STOP_LOSS_PCT, TAKE_PROFIT_PCT,
-    TARGET_ACCURACY, TARGET_SHARPE, TARGET_MAX_DRAWDOWN,
-    MODEL_PATH,
+    TARGET_AUC, TARGET_SHARPE, TARGET_MAX_DRAWDOWN,
+    MODEL_PATH, DATA_INTERVAL, USE_TREND_FILTER, interval_minutes,
 )
 from execution.alpaca_executor import TradingExecutor
 from monitoring.bot_manager import is_running, start, stop, get_log
@@ -41,7 +41,7 @@ def _load_model_signal():
     try:
         from models.trainer import ModelTrainer
         from utils.data_fetcher import DataFetcher
-        from strategies.feature_engineering import FeatureEngineer
+        from strategies.feature_engineering import FeatureEngineer, drop_incomplete_bar
         from strategies.signal_generator import SignalGenerator
 
         trainer = ModelTrainer()
@@ -57,6 +57,8 @@ def _load_model_signal():
         if df is None or df.empty:
             return None
 
+        # Predict on the last CLOSED bar, exactly like the bot does
+        df = drop_incomplete_bar(df, interval_minutes(DATA_INTERVAL))
         df_feat = engineer.create_features(df)
         feature_cols = trainer.feature_cols
         if feature_cols is None:
@@ -70,6 +72,13 @@ def _load_model_signal():
         # Prediction
         probabilities = trainer.predict(latest)  # [[prob_down, prob_up]]
         action, confidence = signal_gen.decide_trade(probabilities)
+
+        # Same 4h-SMA trend filter the bot applies before buying
+        trend_blocked = False
+        if action == 'buy' and USE_TREND_FILTER:
+            sma = df_feat['Macro_SMA_4H'].iloc[-1]
+            if pd.isna(sma) or df_feat['close'].iloc[-1] <= sma:
+                action, trend_blocked = 'hold', True
 
         prob_up = float(probabilities[0][1])
         prob_down = float(probabilities[0][0])
@@ -93,6 +102,8 @@ def _load_model_signal():
             'last_price': last_price,
             'ohlcv': ohlcv,
             'timestamp': str(df_feat.index[-1]),
+            'trend_blocked': trend_blocked,
+            'model_meta': trainer.metadata,
         }
     except Exception as e:
         st.error(f"Error computing signal: {e}")
@@ -264,7 +275,9 @@ def main():
             st.progress(prob_down, text=f"Prob Down: {prob_down:.2%}")
 
             st.markdown(f"**Confidence Threshold:** {CONFIDENCE_THRESHOLD:.0%}")
-            if prob_up >= CONFIDENCE_THRESHOLD:
+            if signal_data.get('trend_blocked'):
+                st.warning("Model says BUY, but price is below the 4h SMA -> HOLD (trend filter)")
+            elif prob_up >= CONFIDENCE_THRESHOLD:
                 st.success(f"Above threshold -> BUY signal")
             elif prob_down >= CONFIDENCE_THRESHOLD:
                 st.error(f"Below threshold -> SELL signal")
@@ -294,13 +307,21 @@ def main():
             r3.metric("Conf. Threshold", f"{CONFIDENCE_THRESHOLD:.0%}")
 
             t1, t2, t3 = st.columns(3)
-            t1.metric("Target Accuracy", f"{TARGET_ACCURACY:.0%}")
+            t1.metric("Target ROC-AUC", f"{TARGET_AUC}")
             t2.metric("Target Sharpe", f"{TARGET_SHARPE}")
             t3.metric("Target Max DD", f"{TARGET_MAX_DRAWDOWN:.0%}")
 
             model_exists = Path(MODEL_PATH).exists()
             st.markdown(f"**Model file:** `{MODEL_PATH}` — "
                         f"{'found' if model_exists else 'NOT FOUND'}")
+            meta = signal_data.get('model_meta') or {}
+            if meta:
+                holdout = meta.get('holdout_classification', {})
+                st.markdown(
+                    f"**Trained on:** {meta.get('fitted_on', '?')} ({meta.get('data_source', '?')})  \n"
+                    f"**Hold-out ROC-AUC:** {holdout.get('roc_auc', float('nan')):.3f} "
+                    f"(test from {meta.get('test_start', '?')})"
+                )
     else:
         st.warning(
             "Could not compute live signal. Make sure the model is trained "
@@ -465,25 +486,19 @@ def main():
     # ── Controls ───────────────────────────────────────────────────────
     st.divider()
     st.subheader("⚙️ Controls")
-    if has_open_orders:
-        col_a, col_b = st.columns(2)
-        with col_a:
-            if st.button("🔄 Cancel All Orders", type="secondary"):
-                executor.cancel_all_orders()
-                st.success("All orders cancelled.")
-                st.rerun()
-        with col_b:
-            if st.button("🛑 Close All Positions", type="primary"):
-                confirm = st.checkbox("Confirm close all?")
-                if confirm:
-                    executor.close_all_positions()
-                    st.warning("All positions closed!")
-    else:
-        if st.button("🛑 Close All Positions", type="primary"):
-            confirm = st.checkbox("Confirm close all?")
-            if confirm:
-                executor.close_all_positions()
-                st.warning("All positions closed!")
+    # The confirmation must exist BEFORE the button is clicked: a checkbox
+    # created inside `if st.button(...)` disappears on the next rerun.
+    col_a, col_b = st.columns(2)
+    with col_a:
+        if has_open_orders and st.button("🔄 Cancel All Orders", type="secondary"):
+            executor.cancel_all_orders()
+            st.success("All orders cancelled.")
+            st.rerun()
+    with col_b:
+        confirm_close = st.checkbox("Yes, close every open position", key="confirm_close_all")
+        if st.button("🛑 Close All Positions", type="primary", disabled=not confirm_close):
+            executor.close_all_positions()
+            st.warning("All positions closed!")
 
     # Auto-refresh every 5 minutes (300 000 ms)
     st.divider()

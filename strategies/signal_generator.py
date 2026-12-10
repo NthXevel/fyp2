@@ -5,11 +5,42 @@ Handles:
     • Trade signal generation (buy / sell / hold) based on model predictions
     • Confidence-based position sizing
     • Per-order stop-loss and take-profit risk management
+
+`model_signals()` is the vectorised version of the live bot's rules
+(scripts/run_bot.py) and is what the backtest uses, so the backtest
+simulates the same strategy the bot trades:
+    BUY  when prob_up > threshold and (trend filter) close > 4h SMA
+    SELL when prob_down > threshold, i.e. prob_up < 1 - threshold,
+         but not within MIN_HOLD_BARS bars of the BUY (enforced by the engine)
+    plus per-order stop-loss / take-profit.
 """
+import numpy as np
+
 from config.settings import (
     CONFIDENCE_THRESHOLD, MIN_PCT_ALLOCATION, MAX_PCT_ALLOCATION,
-    STOP_LOSS_PCT, TAKE_PROFIT_PCT,
+    STOP_LOSS_PCT, TAKE_PROFIT_PCT, USE_TREND_FILTER,
 )
+
+
+def model_signals(prob_up, close=None, macro_sma=None,
+                  threshold: float = CONFIDENCE_THRESHOLD,
+                  use_trend_filter: bool = USE_TREND_FILTER):
+    """
+    Vectorised entry / exit rules shared by the backtest and the live bot.
+
+    Returns:
+        (entry, exit) boolean numpy arrays.
+    """
+    p = np.asarray(prob_up, dtype=float)
+    entry = p > threshold
+    if use_trend_filter:
+        if close is None or macro_sma is None:
+            raise ValueError("Trend filter needs close and macro_sma")
+        c = np.asarray(close, dtype=float)
+        sma = np.asarray(macro_sma, dtype=float)
+        entry &= c > sma          # NaN SMA (warm-up) compares False → no entry
+    exit_ = (1.0 - p) > threshold
+    return entry, exit_
 
 
 class SignalGenerator:

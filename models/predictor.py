@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import pandas as pd
 from models.trainer import ModelTrainer
-from strategies.feature_engineering import FeatureEngineer
+from strategies.feature_engineering import FeatureEngineer, drop_incomplete_bar
 from config.settings import MODEL_PATH, CONFIDENCE_THRESHOLD
 
 
@@ -40,8 +40,8 @@ class Predictor:
         Generate signals for a DataFrame of recent OHLCV bars.
 
         Returns a copy of *df* with added columns:
-            prob_up  – probability that the next bar closes higher
-            signal   – 1 (long), -1 (short), or 0 (flat)
+            prob_up  – model probability of a > +0.5 % move within the next 3 bars
+            signal   – 1 (buy zone), -1 (sell zone), or 0 (hold); the bot is long-only
         """
         df = self.fe.create_features(df)
 
@@ -77,7 +77,10 @@ class Predictor:
         Returns:
             dict with keys: datetime, close, prob_up, signal
         """
-        result_df = self.predict(df)
+        # Only predict on a CLOSED bar (the model never saw half-formed bars)
+        result_df = self.predict(drop_incomplete_bar(df))
+        if "prob_up" not in result_df.columns or result_df.empty:
+            raise ValueError("No valid rows to predict on")
         latest = result_df.iloc[-1]
         return {
             "datetime": str(latest.name),

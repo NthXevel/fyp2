@@ -1,13 +1,19 @@
 """
 Backtesting engine for evaluating trading strategies on historical data.
 
-Improvements over the previous version:
-- Next-bar execution at bar open (instead of same-bar close fill)
-- Configurable spread + slippage
-- Intrabar stop-loss / take-profit using high/low when available
-- Win rate based on per-trade P&L
-- Sharpe annualised with the correct bar frequency
+Design:
+- Strategy-agnostic: takes boolean ENTRY / EXIT signal arrays, so the
+  XGBoost strategy and the baselines (buy & hold, trend filter, logistic
+  regression, ...) all run through the same execution and cost model.
+- Signals are evaluated on bar t's CLOSE and filled at bar t+1's OPEN.
+- Costs: per-side fee + half-spread + slippage on every fill.
+- Intrabar stop-loss / take-profit using high/low. If both are touched in
+  the same bar we assume the stop-loss happened first (conservative).
+- Long-only, one position at a time (same as the live bot).
+- Sharpe annualised with the correct bar count for 24/7 crypto markets.
+- No database needed unless persist=True.
 """
+from __future__ import annotations
 
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -16,446 +22,279 @@ import numpy as np
 import pandas as pd
 
 from config.settings import (
-    STOP_LOSS_PCT,
-    TAKE_PROFIT_PCT,
-    TARGET_SHARPE,
-    TARGET_MAX_DRAWDOWN,
-    TARGET_ACCURACY,
-    MIN_PCT_ALLOCATION,
-    MAX_PCT_ALLOCATION,
+    STOP_LOSS_PCT, TAKE_PROFIT_PCT,
+    TARGET_SHARPE, TARGET_MAX_DRAWDOWN,
+    MIN_PCT_ALLOCATION, MAX_PCT_ALLOCATION,
+    CONFIDENCE_THRESHOLD, MIN_HOLD_BARS,
+    TRANSACTION_COST, SLIPPAGE_BPS, SPREAD_BPS,
+    bars_per_year,
 )
-from strategies.feature_engineering import FORWARD_BARS
-from utils.db_connector import init_database, insert_trade_log, upsert_backtest_metric
 
-# Approximate number of 15-minute bars in a US-equity trading year (6.5h/day * 4 bars/hour * 252)
-BARS_PER_YEAR = 26 * 252
+# 15-minute bars in a 24/7 crypto year: 96 * 365 = 35,040
+BARS_PER_YEAR = bars_per_year('15m', crypto=True)
 
 
 class BacktestEngine:
-    """Long-only backtest engine with next-bar execution, confidence sizing, and SL/TP."""
+    """Long-only backtest engine with next-bar execution, sizing, costs and SL/TP."""
 
     def __init__(
         self,
         initial_capital=100_000,
-        transaction_cost=0.001,
+        transaction_cost=TRANSACTION_COST,
         min_pct=MIN_PCT_ALLOCATION,
         max_pct=MAX_PCT_ALLOCATION,
         stop_loss=STOP_LOSS_PCT,
         take_profit=TAKE_PROFIT_PCT,
-        confidence_threshold=0.5,
-        slippage_bps=5.0,
-        spread_bps=2.0,
+        confidence_threshold=CONFIDENCE_THRESHOLD,
+        slippage_bps=SLIPPAGE_BPS,
+        spread_bps=SPREAD_BPS,
         periods_per_year=BARS_PER_YEAR,
+        min_hold_bars=MIN_HOLD_BARS,
     ):
         self.initial_capital = initial_capital
         self.transaction_cost = transaction_cost
         self.min_pct = min_pct
         self.max_pct = max_pct
-        self.stop_loss = stop_loss
-        self.take_profit = take_profit
+        self.stop_loss = stop_loss          # None disables
+        self.take_profit = take_profit      # None disables
         self.confidence_threshold = confidence_threshold
         self.slippage_bps = slippage_bps
         self.spread_bps = spread_bps
         self.periods_per_year = periods_per_year
+        self.min_hold_bars = min_hold_bars
         self._last_run_id = None
 
-        init_database()
-
+    # ── Execution prices ─────────────────────────────────────────────
     @property
     def _execution_impact(self) -> float:
         """One-sided execution penalty: half-spread + slippage."""
         return (self.spread_bps / 20000.0) + (self.slippage_bps / 10000.0)
 
-    def _buy_exec_price(self, row: pd.Series) -> float:
-        base = row["open"] if "open" in row and pd.notna(row["open"]) else row["close"]
-        return float(base) * (1.0 + self._execution_impact)
-
-    def _sell_exec_price(self, row: pd.Series) -> float:
-        base = row["open"] if "open" in row and pd.notna(row["open"]) else row["close"]
-        return float(base) * (1.0 - self._execution_impact)
-
-    def _sell_exec_price_from_level(self, level: float) -> float:
-        """Used for SL/TP fills when a trigger level is hit intrabar."""
-        return float(level) * (1.0 - self._execution_impact)
-
-    def _mark_price(self, row: pd.Series) -> float:
-        return float(row["close"])
-
-    def _position_dollars(self, capital: float, prob_up: float) -> float:
-        scale = (prob_up - self.confidence_threshold) / (1.0 - self.confidence_threshold)
+    def _position_dollars(self, capital: float, confidence: float | None) -> float:
+        """Confidence-scaled allocation (same formula as SignalGenerator); fixed max_pct if no confidence."""
+        if confidence is None or np.isnan(confidence):
+            return capital * self.max_pct
+        scale = (confidence - self.confidence_threshold) / (1.0 - self.confidence_threshold)
         scale = max(0.0, min(1.0, scale))
-
-        current_min_dollars = capital * self.min_pct
-        current_max_dollars = capital * self.max_pct
-
-        investment = current_min_dollars + scale * (current_max_dollars - current_min_dollars)
+        investment = capital * (self.min_pct + scale * (self.max_pct - self.min_pct))
         return min(investment, capital)
 
-    def _close_position(
-        self,
-        date,
-        action: str,
-        exec_price: float,
-        shares: float,
-        capital: float,
-        confidence: float,
-        trade_log: list,
-        open_trade: dict,
-    ) -> float:
-        revenue = shares * exec_price * (1.0 - self.transaction_cost)
-        capital += revenue
-
-        pnl = revenue - open_trade["entry_cost"]
-        trade_return = pnl / open_trade["entry_cost"] if open_trade["entry_cost"] else 0.0
-
-        trade_log.append(
-            {
-                "date": date,
-                "action": action,
-                "price": exec_price,
-                "shares": shares,
-                "capital": capital,
-                "confidence": confidence,
-                "investment": 0.0,
-                "trade_id": open_trade["trade_id"],
-                "pnl": pnl,
-                "trade_return": trade_return,
-            }
-        )
-        return capital
-
+    # ── Main loop ────────────────────────────────────────────────────
     def run(
         self,
-        test_df,
-        predictions,
-        probabilities,
+        test_df: pd.DataFrame,
+        entry_signals,
+        exit_signals,
+        confidence=None,
         symbol="BTC/USD",
-        timeframe="15m",
         run_id=None,
-        persist=True,
+        persist=False,
     ):
         """
         Execute a long-only backtest.
 
-        Key assumptions:
-        - Signals are generated on bar t close
-        - Orders are executed on bar t+1 open
-        - Intrabar stop-loss / take-profit uses high/low if available
-        - Positions are held for at least FORWARD_BARS completed bars
+        Args:
+            test_df:        OHLC bars (needs 'open' and 'close'; 'high'/'low' for SL/TP).
+            entry_signals:  bool per bar — open a position at the NEXT bar's open.
+            exit_signals:   bool per bar — close the position at the NEXT bar's open
+                            (ignored until the position is min_hold_bars old).
+            confidence:     optional per-bar probability used for position sizing.
+
+        Returns:
+            (results, trade_log): per-bar portfolio values and the fills.
         """
-        required_cols = {"close"}
-        missing = required_cols - set(test_df.columns)
-        if missing:
-            raise ValueError(f"test_df missing required columns: {missing}")
+        n = len(test_df)
+        entry = np.asarray(entry_signals, dtype=bool)
+        exit_ = np.asarray(exit_signals, dtype=bool)
+        conf = None if confidence is None else np.asarray(confidence, dtype=float)
+        if len(entry) != n or len(exit_) != n or (conf is not None and len(conf) != n):
+            raise ValueError("test_df and all signal arrays must have the same length")
 
-        if len(test_df) != len(predictions) or len(test_df) != len(probabilities):
-            raise ValueError("test_df, predictions, and probabilities must have the same length")
+        opens = test_df["open"].to_numpy(float) if "open" in test_df else test_df["close"].to_numpy(float)
+        closes = test_df["close"].to_numpy(float)
+        highs = test_df["high"].to_numpy(float) if "high" in test_df else closes
+        lows = test_df["low"].to_numpy(float) if "low" in test_df else closes
+        dates = test_df.index
+        impact = self._execution_impact
+        fee = self.transaction_cost
 
-        capital = self.initial_capital
+        capital = float(self.initial_capital)
         shares = 0.0
         entry_price = 0.0
+        entry_cost = 0.0
+        entry_date = None
         bars_held = 0
-        min_hold = FORWARD_BARS
+        pending = None            # ("buy", confidence) or ("sell", reason)
+        values = np.empty(n)
+        in_market = np.zeros(n, dtype=bool)
+        trades: list[dict] = []
+        fees_paid = 0.0
 
-        portfolio_values = []
-        trade_log = []
+        def close_position(i, price, reason):
+            nonlocal capital, shares, entry_price, bars_held, fees_paid
+            gross = shares * price
+            fees_paid += gross * fee
+            revenue = gross * (1.0 - fee)
+            capital += revenue
+            pnl = revenue - entry_cost
+            trades.append({
+                "entry_date": entry_date, "exit_date": dates[i], "reason": reason,
+                "entry_price": entry_price, "exit_price": price, "shares": shares,
+                "cost": entry_cost, "proceeds": revenue, "pnl": pnl,
+                "trade_return": pnl / entry_cost if entry_cost else 0.0,
+                "bars_held": bars_held,
+            })
+            shares, entry_price, bars_held = 0.0, 0.0, 0
 
-        pending_order = None
-        open_trade = None
-
-        for i, (date, row) in enumerate(test_df.iterrows()):
-            pred = int(predictions[i])
-            prob_up = float(probabilities[i, 1])
-
-            # 1) Execute pending order from previous bar at THIS bar open
-            if pending_order is not None:
-                side = pending_order["side"]
-                reason = pending_order["reason"]
-                order_confidence = pending_order["confidence"]
-
+        for i in range(n):
+            # 1) Fill the order decided at the previous bar's close, at this bar's open
+            if pending is not None:
+                side, payload = pending
                 if side == "buy" and shares == 0:
-                    exec_price = self._buy_exec_price(row)
-                    investment = self._position_dollars(capital, order_confidence)
-
-                    new_shares = round(investment / (exec_price * (1.0 + self.transaction_cost)), 5)
-                    cost = new_shares * exec_price * (1.0 + self.transaction_cost)
-
-                    if new_shares > 0 and cost <= capital:
+                    price = opens[i] * (1.0 + impact)
+                    dollars = self._position_dollars(capital, payload)
+                    qty = dollars / (price * (1.0 + fee))
+                    if qty > 0:
+                        cost = qty * price * (1.0 + fee)
+                        fees_paid += qty * price * fee
                         capital -= cost
-                        shares = new_shares
-                        entry_price = exec_price
-                        bars_held = 0
+                        shares, entry_price, entry_cost = qty, price, cost
+                        entry_date, bars_held = dates[i], 0
+                elif side == "sell" and shares > 0:
+                    close_position(i, opens[i] * (1.0 - impact), payload)
+                pending = None
 
-                        open_trade = {
-                            "trade_id": uuid4().hex[:12],
-                            "entry_date": date,
-                            "entry_price": exec_price,
-                            "entry_cost": cost,
-                            "shares": new_shares,
-                        }
+            # 2) Intrabar stop-loss / take-profit (stop-loss checked first)
+            if shares > 0:
+                if self.stop_loss is not None and lows[i] <= entry_price * (1.0 - self.stop_loss):
+                    level = min(entry_price * (1.0 - self.stop_loss), opens[i])  # gap-down fills at the open
+                    close_position(i, level * (1.0 - impact), "SL")
+                elif self.take_profit is not None and highs[i] >= entry_price * (1.0 + self.take_profit):
+                    level = entry_price * (1.0 + self.take_profit)
+                    close_position(i, level * (1.0 - impact), "TP")
 
-                        trade_log.append(
-                            {
-                                "date": date,
-                                "action": reason,
-                                "price": exec_price,
-                                "shares": shares,
-                                "capital": capital,
-                                "confidence": order_confidence,
-                                "investment": cost,
-                                "trade_id": open_trade["trade_id"],
-                                "pnl": np.nan,
-                                "trade_return": np.nan,
-                            }
-                        )
-
-                elif side == "sell" and shares > 0 and open_trade is not None:
-                    exec_price = self._sell_exec_price(row)
-                    capital = self._close_position(
-                        date=date,
-                        action=reason,
-                        exec_price=exec_price,
-                        shares=shares,
-                        capital=capital,
-                        confidence=order_confidence,
-                        trade_log=trade_log,
-                        open_trade=open_trade,
-                    )
-                    shares = 0.0
-                    entry_price = 0.0
-                    bars_held = 0
-                    open_trade = None
-
-                pending_order = None
-
-            # 2) Intrabar SL/TP check after any open-fill
-            if shares > 0 and open_trade is not None:
-                low_price = float(row["low"]) if "low" in row and pd.notna(row["low"]) else float(row["close"])
-                high_price = float(row["high"]) if "high" in row and pd.notna(row["high"]) else float(row["close"])
-
-                stop_level = entry_price * (1.0 - self.stop_loss)
-                take_level = entry_price * (1.0 + self.take_profit)
-
-                # Conservative assumption: if both are touched in the same bar, stop-loss happens first
-                if low_price <= stop_level:
-                    exec_price = self._sell_exec_price_from_level(stop_level)
-                    capital = self._close_position(
-                        date=date,
-                        action="SELL (SL)",
-                        exec_price=exec_price,
-                        shares=shares,
-                        capital=capital,
-                        confidence=prob_up,
-                        trade_log=trade_log,
-                        open_trade=open_trade,
-                    )
-                    shares = 0.0
-                    entry_price = 0.0
-                    bars_held = 0
-                    open_trade = None
-
-                elif high_price >= take_level:
-                    exec_price = self._sell_exec_price_from_level(take_level)
-                    capital = self._close_position(
-                        date=date,
-                        action="SELL (TP)",
-                        exec_price=exec_price,
-                        shares=shares,
-                        capital=capital,
-                        confidence=prob_up,
-                        trade_log=trade_log,
-                        open_trade=open_trade,
-                    )
-                    shares = 0.0
-                    entry_price = 0.0
-                    bars_held = 0
-                    open_trade = None
-
-            # 3) Mark to market at close
-            mark_price = self._mark_price(row)
-            portfolio_value = capital + shares * mark_price
-            portfolio_values.append(
-                {
-                    "date": date,
-                    "PortfolioValue": portfolio_value,
-                    "Capital": capital,
-                    "Shares": shares,
-                }
-            )
-
-            # 4) End-of-bar holding count
+            # 3) Mark to market at the close
+            values[i] = capital + shares * closes[i]
+            in_market[i] = shares > 0
             if shares > 0:
                 bars_held += 1
 
-            # 5) Generate signal at close for NEXT bar open execution
-            if i < len(test_df) - 1:
-                if shares == 0 and pred == 1 and prob_up >= self.confidence_threshold:
-                    pending_order = {
-                        "side": "buy",
-                        "reason": "BUY",
-                        "confidence": prob_up,
-                    }
+            # 4) Decide at the close, execute at the next open
+            if i < n - 1:
+                if shares == 0 and entry[i]:
+                    pending = ("buy", None if conf is None else conf[i])
+                elif shares > 0 and bars_held >= self.min_hold_bars and exit_[i]:
+                    pending = ("sell", "SIGNAL")
 
-                elif shares > 0 and bars_held >= min_hold and pred == 0:
-                    pending_order = {
-                        "side": "sell",
-                        "reason": "SELL",
-                        "confidence": prob_up,
-                    }
+        # 5) Close anything still open at the final close
+        if shares > 0:
+            close_position(n - 1, closes[-1] * (1.0 - impact), "END")
+            values[-1] = capital
 
-        results = pd.DataFrame(portfolio_values).set_index("date")
-        trade_log_df = pd.DataFrame(trade_log)
+        results = pd.DataFrame({"PortfolioValue": values, "InMarket": in_market}, index=dates)
+        trade_log = pd.DataFrame(trades)
+        self._last_fees = fees_paid
+        self._last_run_id = run_id or f"backtest-{datetime.now(timezone.utc):%Y%m%d%H%M%S}-{uuid4().hex[:8]}"
 
-        # 6) Force-close any remaining open position at final close
-        if shares > 0 and open_trade is not None and not results.empty:
-            last_date = results.index[-1]
-            last_close = float(test_df.iloc[-1]["close"])
-            final_exec_price = self._sell_exec_price_from_level(last_close)
+        if persist and not trade_log.empty:
+            self._persist_trade_log(trade_log, symbol=symbol, run_id=self._last_run_id)
+        return results, trade_log
 
-            capital = self._close_position(
-                date=last_date,
-                action="SELL (EOD)",
-                exec_price=final_exec_price,
-                shares=shares,
-                capital=capital,
-                confidence=0.0,
-                trade_log=trade_log,
-                open_trade=open_trade,
-            )
-            shares = 0.0
-            entry_price = 0.0
-            bars_held = 0
-            open_trade = None
-
-            trade_log_df = pd.DataFrame(trade_log)
-            results.iloc[-1, results.columns.get_loc("PortfolioValue")] = capital
-            results.iloc[-1, results.columns.get_loc("Capital")] = capital
-            results.iloc[-1, results.columns.get_loc("Shares")] = 0.0
-
-        run_key = run_id or f"backtest-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:8]}"
-        self._last_run_id = run_key
-
-        if persist and not trade_log_df.empty:
-            self._persist_trade_log(trade_log_df, symbol=symbol, run_id=run_key)
-
-        return results, trade_log_df
-
+    # ── Persistence (optional) ───────────────────────────────────────
     @staticmethod
     def _persist_trade_log(trade_log: pd.DataFrame, symbol: str, run_id: str) -> None:
-        """Write backtest trade events to trade_logs table."""
-        for _, row in trade_log.iterrows():
-            event_time = row["date"]
-            if isinstance(event_time, pd.Timestamp):
-                event_time = event_time.to_pydatetime()
-            if event_time.tzinfo is None:
-                event_time = event_time.replace(tzinfo=timezone.utc)
+        """Write backtest fills to the trade_logs table (needs DATABASE_URL)."""
+        from utils.db_connector import init_database, insert_trade_log
 
-            insert_trade_log(
-                event_time=event_time,
-                symbol=symbol,
-                action=str(row["action"]),
-                qty=float(row["shares"]),
-                price=float(row["price"]),
-                confidence=float(row.get("confidence", 0.0)),
-                investment=float(row.get("investment", 0.0)),
-                capital=float(row.get("capital", 0.0)),
-                venue="backtest",
-                mode="backtest",
-                run_id=run_id,
-            )
+        init_database()
+        for _, t in trade_log.iterrows():
+            for when, action, price, investment in (
+                (t["entry_date"], "BUY", t["entry_price"], t["cost"]),
+                (t["exit_date"], f"SELL ({t['reason']})", t["exit_price"], 0.0),
+            ):
+                ts = pd.Timestamp(when).to_pydatetime()
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone.utc)
+                insert_trade_log(
+                    event_time=ts, symbol=symbol, action=action,
+                    qty=float(t["shares"]), price=float(price),
+                    confidence=0.0, investment=float(investment), capital=0.0,
+                    venue="backtest", mode="backtest", run_id=run_id,
+                )
 
+    # ── Metrics ──────────────────────────────────────────────────────
     @staticmethod
-    def calc_sharpe(returns, periods=252):
-        """Annualised Sharpe ratio from bar-level returns."""
+    def calc_sharpe(returns, periods=BARS_PER_YEAR):
+        """Annualised Sharpe ratio (risk-free rate 0) from bar-level returns."""
+        returns = pd.Series(returns).dropna()
         if len(returns) == 0 or returns.std() == 0:
             return 0.0
         return float(np.sqrt(periods) * returns.mean() / returns.std())
 
     @staticmethod
     def calc_max_drawdown(portfolio_values):
-        """Maximum drawdown from a portfolio value series."""
-        cum_max = portfolio_values.cummax()
-        drawdown = (portfolio_values - cum_max) / cum_max
+        """Maximum drawdown from a portfolio value series (negative number)."""
+        pv = pd.Series(portfolio_values)
+        drawdown = (pv - pv.cummax()) / pv.cummax()
         return float(drawdown.min())
 
-    def summary(
-        self,
-        results,
-        trade_log,
-        test_accuracy,
-        symbol="BTC/USD",
-        timeframe="15m",
-        run_id=None,
-        persist=True,
-    ):
-        """Compute and print a performance summary."""
-        if results.empty:
-            raise ValueError("results is empty; cannot compute summary")
-
-        bar_returns = results["PortfolioValue"].pct_change().dropna()
-        final_capital = float(results["PortfolioValue"].iloc[-1])
-        cum_return = (final_capital - self.initial_capital) / self.initial_capital
-
-        sharpe = self.calc_sharpe(bar_returns, periods=self.periods_per_year)
-        max_dd = self.calc_max_drawdown(results["PortfolioValue"])
-
-        num_trades = len(trade_log)
-        num_buys = int((trade_log["action"] == "BUY").sum()) if len(trade_log) else 0
-        sell_mask = trade_log["action"].astype(str).str.startswith("SELL") if len(trade_log) else pd.Series(dtype=bool)
-        num_sells = int(sell_mask.sum()) if len(trade_log) else 0
-
-        win_rate = 0.0
-        if len(trade_log) and "pnl" in trade_log.columns and num_sells > 0:
-            closed_trades = trade_log[sell_mask].copy()
-            win_rate = float((closed_trades["pnl"] > 0).mean())
-
-        def check(val, target, higher_better=True):
-            return "[Y]" if (val >= target if higher_better else val <= target) else "[X]"
-
-        print(f"Initial capital: ${self.initial_capital:,.2f}")
-        print(f"Final capital:   ${final_capital:,.2f}")
-        print(f"Cumulative return: {cum_return:.2%}")
-        print()
-        print(f" Accuracy: {test_accuracy:.4f} {check(test_accuracy, TARGET_ACCURACY)} target >= {TARGET_ACCURACY}")
-        print(f" Sharpe:   {sharpe:.3f} {check(sharpe, TARGET_SHARPE)} target >= {TARGET_SHARPE}")
-        print(f" Max DD:   {max_dd:.2%} {check(abs(max_dd), TARGET_MAX_DRAWDOWN, higher_better=False)} target <= {TARGET_MAX_DRAWDOWN:.0%}")
-        print(f" Win rate: {win_rate:.2%}")
-        print(f" Trades:   {num_trades} (buys: {num_buys}, sells: {num_sells})")
-
-        metrics = {
-            "initial_capital": self.initial_capital,
-            "final_capital": round(final_capital, 2),
-            "cumulative_return": round(cum_return, 4),
-            "sharpe_ratio": round(sharpe, 3),
-            "max_drawdown": round(max_dd, 4),
-            "win_rate": round(win_rate, 4),
-            "num_trades": num_trades,
-            "test_accuracy": round(test_accuracy, 4),
+    def metrics(self, results: pd.DataFrame, trade_log: pd.DataFrame) -> dict:
+        """Performance metrics for one backtest run."""
+        pv = results["PortfolioValue"]
+        bar_ret = pv.pct_change().dropna()
+        years = len(pv) / self.periods_per_year
+        total = pv.iloc[-1] / self.initial_capital - 1
+        cagr = (pv.iloc[-1] / self.initial_capital) ** (1 / years) - 1 if years > 0 and pv.iloc[-1] > 0 else float("nan")
+        n_trades = len(trade_log)
+        return {
+            "final_capital": float(pv.iloc[-1]),
+            "total_return": float(total),
+            "cagr": float(cagr),
+            "ann_volatility": float(bar_ret.std() * np.sqrt(self.periods_per_year)),
+            "sharpe": self.calc_sharpe(bar_ret, self.periods_per_year),
+            "max_drawdown": self.calc_max_drawdown(pv),
+            "num_trades": int(n_trades),
+            "win_rate": float((trade_log["pnl"] > 0).mean()) if n_trades else float("nan"),
+            "avg_trade_return": float(trade_log["trade_return"].mean()) if n_trades else float("nan"),
+            "exposure": float(results["InMarket"].mean()),
+            "fees_paid": float(getattr(self, "_last_fees", 0.0)),
         }
 
+    def summary(self, results, trade_log, symbol="BTC/USD", timeframe="15m",
+                extra_metadata: dict | None = None, test_accuracy: float = float("nan"),
+                persist=False) -> dict:
+        """Print and (optionally) persist a performance summary."""
+        m = self.metrics(results, trade_log)
+
+        def check(ok):
+            return "[Y]" if ok else "[X]"
+
+        print(f"  Final capital : ${m['final_capital']:,.2f}   (start ${self.initial_capital:,.0f})")
+        print(f"  Total return  : {m['total_return']:.2%}   CAGR {m['cagr']:.2%}")
+        print(f"  Sharpe        : {m['sharpe']:.3f} {check(m['sharpe'] >= TARGET_SHARPE)} target >= {TARGET_SHARPE}")
+        print(f"  Max drawdown  : {m['max_drawdown']:.2%} {check(abs(m['max_drawdown']) <= TARGET_MAX_DRAWDOWN)} target <= {TARGET_MAX_DRAWDOWN:.0%}")
+        print(f"  Trades        : {m['num_trades']}   win rate {m['win_rate']:.2%}   exposure {m['exposure']:.2%}")
+        print(f"  Fees paid     : ${m['fees_paid']:,.2f}")
+
         if persist:
-            run_key = run_id or self._last_run_id or f"backtest-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:8]}"
+            from utils.db_connector import init_database, upsert_backtest_metric
+
+            init_database()
             upsert_backtest_metric(
-                run_id=run_key,
-                symbol=symbol,
-                timeframe=timeframe,
+                run_id=self._last_run_id, symbol=symbol, timeframe=timeframe,
                 initial_capital=float(self.initial_capital),
-                final_capital=float(metrics["final_capital"]),
-                cumulative_return=float(metrics["cumulative_return"]),
-                sharpe_ratio=float(metrics["sharpe_ratio"]),
-                max_drawdown=float(metrics["max_drawdown"]),
-                win_rate=float(metrics["win_rate"]),
-                num_trades=int(metrics["num_trades"]),
-                test_accuracy=float(metrics["test_accuracy"]),
+                final_capital=m["final_capital"], cumulative_return=m["total_return"],
+                sharpe_ratio=m["sharpe"], max_drawdown=m["max_drawdown"],
+                win_rate=0.0 if np.isnan(m["win_rate"]) else m["win_rate"],
+                num_trades=m["num_trades"], test_accuracy=float(test_accuracy),
                 metadata={
                     "transaction_cost": self.transaction_cost,
                     "confidence_threshold": self.confidence_threshold,
-                    "stop_loss": self.stop_loss,
-                    "take_profit": self.take_profit,
-                    "slippage_bps": self.slippage_bps,
-                    "spread_bps": self.spread_bps,
+                    "stop_loss": self.stop_loss, "take_profit": self.take_profit,
+                    "slippage_bps": self.slippage_bps, "spread_bps": self.spread_bps,
                     "periods_per_year": self.periods_per_year,
+                    "min_hold_bars": self.min_hold_bars,
+                    **(extra_metadata or {}),
                 },
             )
-
-        return metrics
+        return m

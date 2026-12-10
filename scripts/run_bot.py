@@ -1,10 +1,11 @@
 """
-Main trading bot script for real-time trading
+Main trading bot script for real-time (paper) trading.
 
-Targets:
-    • Accuracy  ≥ 55 %
-    • Sharpe    ≥ 0.5
-    • Max DD    ≤ 10 %
+Every 15 minutes the bot predicts on the last CLOSED 15m bar and applies the
+same rules that the backtest simulates (strategies/signal_generator.py):
+    BUY  if prob_up > CONFIDENCE_THRESHOLD and price > 4h SMA (trend filter)
+    SELL if prob_down > CONFIDENCE_THRESHOLD, not within MIN_HOLD_BARS of the BUY
+    plus per-order stop-loss / take-profit checked every 5 minutes.
 """
 import time
 import sys
@@ -16,15 +17,16 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 
 from models.trainer import ModelTrainer
 from utils.data_fetcher import DataFetcher
-from strategies.feature_engineering import FeatureEngineer
+from strategies.feature_engineering import FeatureEngineer, drop_incomplete_bar
 from strategies.signal_generator import SignalGenerator
 from execution.alpaca_executor import TradingExecutor
 from config.settings import (
     STOCK_SYMBOL, INVESTMENT_AMOUNT, LOOKBACK_PERIOD, DATA_INTERVAL,
     CONFIDENCE_THRESHOLD, MIN_PCT_ALLOCATION, MAX_PCT_ALLOCATION,
     STOP_LOSS_PCT, TAKE_PROFIT_PCT,
-    TARGET_ACCURACY, TARGET_SHARPE, TARGET_MAX_DRAWDOWN,
-    is_crypto,
+    TARGET_AUC, TARGET_SHARPE, TARGET_MAX_DRAWDOWN,
+    MIN_HOLD_BARS, USE_TREND_FILTER,
+    is_crypto, interval_minutes,
 )
 from utils.db_connector import init_database, insert_prediction
 
@@ -36,7 +38,7 @@ class TradingBot:
         self.engineer = FeatureEngineer()
         self.executor = TradingExecutor()
         self.signal = SignalGenerator()
-        self.sell_cooldown_bars_after_buy = 8
+        self.sell_cooldown_bars_after_buy = MIN_HOLD_BARS   # same rule as the backtest
         self.sell_cooldown_remaining = 0
         init_database()
 
@@ -57,7 +59,7 @@ class TradingBot:
             sys.exit(1)
 
         print(f"Trading Bot initialized for {STOCK_SYMBOL}")
-        print(f"Targets: Acc >= {TARGET_ACCURACY:.0%}  |  "
+        print(f"Targets: AUC >= {TARGET_AUC}  |  "
               f"Sharpe >= {TARGET_SHARPE}  |  Max DD <= {TARGET_MAX_DRAWDOWN:.0%}")
         print(f"Confidence threshold: {CONFIDENCE_THRESHOLD}")
         print(f"Stop-loss: {STOP_LOSS_PCT:.1%}  |  Take-profit: {TAKE_PROFIT_PCT:.1%}")
@@ -72,9 +74,12 @@ class TradingBot:
         """
         # Need enough bars for indicator warmup; fetch extra days
         df = self.fetcher.get_historical_data(days=min(LOOKBACK_PERIOD + 10, 59))
-        if df is None:
+        if df is None or df.empty:
             return None
 
+        # The provider's last row is the bar that is still forming; the model
+        # was trained on closed bars only, so predict on the last closed bar.
+        df = drop_incomplete_bar(df, interval_minutes(DATA_INTERVAL))
         df = self.engineer.create_features(df)
         feature_cols = self.trainer.feature_cols
 
@@ -117,27 +122,29 @@ class TradingBot:
                 print(f"Confidence: {confidence:.2%} -> Investment: ${investment:.2f} -> Qty: {qty} shares")
 
                 if qty > 0 and float(account['buying_power']) > qty * current_price:
-                    self.executor.place_buy_order(
+                    order = self.executor.place_buy_order(
                         qty,
                         confidence=confidence,
                         investment=investment,
                         capital=float(account['equity']),
                     )
-                    self.entry_price = current_price
-                    self.sell_cooldown_remaining = self.sell_cooldown_bars_after_buy
+                    if order is not None:   # only track the position if Alpaca accepted the order
+                        self.entry_price = current_price
+                        self.sell_cooldown_remaining = self.sell_cooldown_bars_after_buy
                 else:
                     print(f"Insufficient buying power. Available: ${account['buying_power']}")
 
         elif action == 'sell':
             if position and position['qty'] > 0:
                 sell_qty = position['qty'] if self._is_crypto else int(position['qty'])
-                self.executor.place_sell_order(
+                order = self.executor.place_sell_order(
                     sell_qty,
                     confidence=confidence,
                     capital=float(account['equity']),
                 )
-                self.entry_price = None
-                self.sell_cooldown_remaining = 0
+                if order is not None:
+                    self.entry_price = None
+                    self.sell_cooldown_remaining = 0
             else:
                 print("No position to sell")
 
@@ -206,7 +213,7 @@ class TradingBot:
                     action, confidence = self.signal.decide_trade(probabilities)
 
                     # Macro trend filter: only buy when price > 4h SMA
-                    if action == 'buy':
+                    if action == 'buy' and USE_TREND_FILTER:
                         trend_price = quote['c'] if quote else latest_close
                         if macro_sma_4h is None or trend_price is None:
                             action = 'hold'

@@ -74,6 +74,53 @@ class DataFetcher:
             print(f"Exception occurred while fetching data: {e}")
             return None
 
+    @staticmethod
+    def get_alpaca_bars(symbol: str, interval: str = "15m", days: int | None = None,
+                        start=None, end=None) -> pd.DataFrame | None:
+        """
+        Fetch crypto bars from Alpaca's market-data API (free, no API key
+        needed for crypto; history starts in 2021). Paging is handled by
+        alpaca-py. Returns a DataFrame indexed by UTC bar-open time.
+        """
+        from alpaca.data.historical import CryptoHistoricalDataClient
+        from alpaca.data.requests import CryptoBarsRequest
+        from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+
+        units = {"m": TimeFrameUnit.Minute, "Min": TimeFrameUnit.Minute,
+                 "h": TimeFrameUnit.Hour, "Hour": TimeFrameUnit.Hour,
+                 "d": TimeFrameUnit.Day, "Day": TimeFrameUnit.Day}
+        amount = int("".join(ch for ch in interval if ch.isdigit()) or 1)
+        unit = units["".join(ch for ch in interval if not ch.isdigit())]
+
+        def _utc(x):
+            ts = pd.Timestamp(x)
+            return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+        end_ts = _utc(end) if end is not None else pd.Timestamp.now(tz="UTC")
+        if start is not None:
+            start_ts = _utc(start)
+        else:
+            start_ts = end_ts - pd.Timedelta(days=days or DATA_DAYS)
+        try:
+            client = CryptoHistoricalDataClient()
+            request = CryptoBarsRequest(
+                symbol_or_symbols=symbol,
+                timeframe=TimeFrame(amount, unit),
+                start=start_ts.to_pydatetime(),
+                end=end_ts.to_pydatetime(),
+            )
+            df = client.get_crypto_bars(request).df
+            if df.empty:
+                return None
+            if isinstance(df.index, pd.MultiIndex):
+                df = df.xs(symbol, level="symbol")
+            df = df[["open", "high", "low", "close", "volume"]].astype(float)
+            df.index = pd.DatetimeIndex(df.index, name="date").tz_convert("UTC")
+            return df
+        except Exception as e:
+            print(f"Exception occurred while fetching Alpaca bars: {e}")
+            return None
+
     def get_historical_data_from_db(self, days=DATA_DAYS, interval=None):
         """Load historical bars from PostgreSQL."""
         if interval is None:

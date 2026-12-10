@@ -48,3 +48,19 @@ models/*.joblib
 
 # Logs
 *.log
+
+# Testing
+.pytest_cache/
+
+# Bot runtime state (machine-specific)
+.bot.pid
+
+# Anaconda Navigator metadata
+anaconda_projects/
+
+# Market data cache (~55 MB, re-create with: python -m scripts.download_data)
+data/binance/
+data/*.parquet
+
+# Note: models/saved/xgboost_model.pkl IS committed on purpose — the
+# Streamlit dashboard and the bot load it. Retrain with: python -m scripts.train

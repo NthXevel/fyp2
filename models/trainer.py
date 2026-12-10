@@ -1,25 +1,28 @@
 """
-models/trainer.py — XGBoost training with walk-forward CV + Optuna hyperparameter tuning
+models/trainer.py — XGBoost training with time-aware walk-forward CV + Optuna tuning.
 
-Walk-forward cross-validation prevents data leakage in time-series data.
-Optuna replaces GridSearchCV for faster, smarter hyperparameter search.
+Leakage controls
+----------------
+* Splits are made on TIMESTAMPS, not row numbers. With several symbols
+  stacked into one table, one timestamp spans several rows; splitting by
+  rows could put BTC at time t in validation and ETH at time t in training.
+* A purge gap (in bars) separates each training window from the following
+  validation window. It must be at least the label horizon (FORWARD_BARS),
+  otherwise the last training labels "see" prices inside the validation window.
 """
 from __future__ import annotations
 
 import os
 import pickle
+from datetime import datetime, timezone
+
 import numpy as np
+import optuna
 import pandas as pd
 import xgboost as xgb
-import optuna
-from sklearn.metrics import (
-    roc_auc_score, f1_score, accuracy_score,
-    classification_report, confusion_matrix,
-)
-from config.settings import (
-    MODEL_PATH, TEST_SIZE, RANDOM_STATE,
-    TARGET_ACCURACY, TARGET_SHARPE, TARGET_MAX_DRAWDOWN,
-)
+
+from config.settings import MODEL_PATH, RANDOM_STATE, EMBARGO_BARS, CONFIDENCE_THRESHOLD
+from models.evaluation import classification_metrics, format_classification_metrics
 
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
@@ -28,187 +31,149 @@ optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 class WalkForwardCV:
     """
-    Rolling / expanding walk-forward cross-validation for time-series data.
-    Ensures NO data leakage between train and validation splits.
-    """
-    def __init__(self, n_splits: int = 5, gap: int = 0, expanding: bool = True):
-        self.n_splits  = n_splits
-        self.gap       = gap          # bars between train end and val start
-        self.expanding = expanding    # True = expanding window, False = rolling
+    Expanding (or rolling) walk-forward cross-validation on timestamps.
 
-    def split(self, X):
-        n = len(X)
-        fold_size = n // (self.n_splits + 1)
+    The unique timestamps are cut into n_splits + 1 equal blocks. Fold i
+    trains on blocks [0..i) (or only block i-1 when expanding=False),
+    skips `gap` timestamps, and validates on the next block. Every row that
+    shares a timestamp always lands on the same side of a split.
+    """
+
+    def __init__(self, n_splits: int = 5, gap: int = EMBARGO_BARS, expanding: bool = True):
+        self.n_splits = n_splits
+        self.gap = gap              # timestamps (bars) purged between train end and val start
+        self.expanding = expanding  # True = expanding window, False = rolling
+
+    @staticmethod
+    def _timestamps(X, timestamps=None) -> np.ndarray:
+        if timestamps is not None:
+            return np.asarray(timestamps)
+        if isinstance(X, (pd.DataFrame, pd.Series)) and isinstance(X.index, pd.DatetimeIndex):
+            idx = X.index.tz_convert(None) if X.index.tz is not None else X.index
+            return idx.to_numpy()
+        # Fallback for plain arrays: each row is its own timestamp
+        return np.arange(len(X))
+
+    def split(self, X, timestamps=None) -> list[tuple[np.ndarray, np.ndarray]]:
+        ts = self._timestamps(X, timestamps)
+        uniq = np.unique(ts)                      # sorted
+        n = len(uniq)
+        block = n // (self.n_splits + 1)
+        if block <= self.gap:
+            raise ValueError(f"Not enough data: block of {block} bars <= gap of {self.gap} bars")
+
         splits = []
         for i in range(1, self.n_splits + 1):
-            if self.expanding:
-                train_end = fold_size * i
-                train_idx = np.arange(0, train_end)
-            else:
-                train_start = max(0, fold_size * (i - 1))
-                train_end   = fold_size * i
-                train_idx   = np.arange(train_start, train_end)
-
+            train_end = block * i                             # first timestamp NOT in train
+            train_start = 0 if self.expanding else block * (i - 1)
             val_start = train_end + self.gap
-            val_end   = min(val_start + fold_size, n)
-            val_idx   = np.arange(val_start, val_end)
-
-            if len(val_idx) > 0:
-                splits.append((train_idx, val_idx))
+            val_end = min(train_end + block, n) if i < self.n_splits else n
+            if val_start >= val_end:
+                continue
+            train_mask = (ts >= uniq[train_start]) & (ts < uniq[train_end])
+            val_mask = (ts >= uniq[val_start]) & (ts <= uniq[val_end - 1])
+            splits.append((np.flatnonzero(train_mask), np.flatnonzero(val_mask)))
         return splits
 
 
 # ─── Model Trainer ───────────────────────────────────────────────────────────
+
+def base_params(y) -> dict:
+    """Fixed (non-tuned) XGBoost settings, including the class-imbalance weight."""
+    y = np.asarray(y)
+    pos = int((y == 1).sum())
+    neg = int((y == 0).sum())
+    return {
+        "scale_pos_weight": neg / pos if pos > 0 else 1.0,
+        "objective": "binary:logistic",
+        "eval_metric": "auc",
+        "tree_method": "hist",
+        "n_jobs": -1,
+        "random_state": RANDOM_STATE,
+        "verbosity": 0,
+    }
+
 
 class ModelTrainer:
     def __init__(self, model_path=MODEL_PATH):
         self.model: xgb.XGBClassifier | None = None
         self.model_path = model_path
         self.feature_cols: list[str] | None = None
+        self.metadata: dict = {}
 
     # ── Optuna objective ─────────────────────────────────────────────
-    def _objective(self, trial: optuna.Trial, X, y) -> float:
+    def _objective(self, trial: optuna.Trial, X, y, cv: WalkForwardCV) -> float:
         """Single Optuna trial: train with sampled params, score via walk-forward CV."""
-        
-        # Calculate class weight to fix Bull Market Bias
-        pos_count = (y == 1).sum()
-        neg_count = (y == 0).sum()
-        scale_weight = neg_count / pos_count if pos_count > 0 else 1.0
+        from sklearn.metrics import roc_auc_score
 
         params = {
-            "n_estimators":      trial.suggest_int("n_estimators", 100, 600),
-            "max_depth":         trial.suggest_int("max_depth", 3, 8),
-            "learning_rate":     trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
-            "subsample":         trial.suggest_float("subsample", 0.6, 1.0),
-            "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.5, 1.0),
-            "min_child_weight":  trial.suggest_int("min_child_weight", 1, 10),
-            "gamma":             trial.suggest_float("gamma", 0.0, 0.5),
-            "reg_alpha":         trial.suggest_float("reg_alpha", 1e-4, 1.0, log=True),
-            "reg_lambda":        trial.suggest_float("reg_lambda", 1e-4, 1.0, log=True),
-            "scale_pos_weight":  scale_weight, # <--- ADD THIS HERE
-            "objective":         "binary:logistic",
-            "eval_metric":       "auc",
-            "random_state":      RANDOM_STATE,
-            "verbosity":         0,
+            "n_estimators":     trial.suggest_int("n_estimators", 100, 600),
+            "max_depth":        trial.suggest_int("max_depth", 3, 8),
+            "learning_rate":    trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
+            "subsample":        trial.suggest_float("subsample", 0.6, 1.0),
+            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.5, 1.0),
+            "min_child_weight": trial.suggest_int("min_child_weight", 1, 10),
+            "gamma":            trial.suggest_float("gamma", 0.0, 0.5),
+            "reg_alpha":        trial.suggest_float("reg_alpha", 1e-4, 1.0, log=True),
+            "reg_lambda":       trial.suggest_float("reg_lambda", 1e-4, 1.0, log=True),
         }
 
-        cv = WalkForwardCV(n_splits=3, gap=5)
         auc_scores = []
-
-        X_arr = X if isinstance(X, pd.DataFrame) else pd.DataFrame(X)
-
-        for train_idx, val_idx in cv.split(X_arr):
-            X_tr  = X_arr.iloc[train_idx]
-            X_val = X_arr.iloc[val_idx]
-            y_tr  = y.iloc[train_idx] if hasattr(y, 'iloc') else y[train_idx]
-            y_val = y.iloc[val_idx]   if hasattr(y, 'iloc') else y[val_idx]
-
-            clf = xgb.XGBClassifier(**params)
-            clf.fit(X_tr, y_tr, eval_set=[(X_val, y_val)], verbose=False)
+        for train_idx, val_idx in cv.split(X):
+            X_tr, X_val = X.iloc[train_idx], X.iloc[val_idx]
+            y_tr, y_val = y.iloc[train_idx], y.iloc[val_idx]
+            clf = xgb.XGBClassifier(**params, **base_params(y_tr))
+            clf.fit(X_tr, y_tr, verbose=False)
             prob = clf.predict_proba(X_val)[:, 1]
             auc_scores.append(roc_auc_score(y_val, prob))
-
         return float(np.mean(auc_scores))
 
     # ── Optuna tuning ────────────────────────────────────────────────
-    def tune(self, X, y, n_trials: int = 50) -> dict:
-        """Run Optuna hyperparameter search. Returns best params dict."""
-        print(f"\nStarting Optuna tuning: {n_trials} trials …")
-        study = optuna.create_study(direction="maximize")
-        study.optimize(
-            lambda t: self._objective(t, X, y),
-            n_trials=n_trials,
-            show_progress_bar=True,
-        )
+    def tune(self, X, y, n_trials: int = 50, n_splits: int = 3,
+             gap: int = EMBARGO_BARS) -> tuple[dict, float]:
+        """
+        Run an Optuna search scored by time-aware walk-forward CV AUC.
+        X must have a DatetimeIndex. Returns (best_params, best_cv_auc).
+        """
+        cv = WalkForwardCV(n_splits=n_splits, gap=gap)
+        print(f"\nOptuna tuning: {n_trials} trials, {n_splits}-fold walk-forward CV, "
+              f"gap={gap} bars ...")
+        sampler = optuna.samplers.TPESampler(seed=RANDOM_STATE)
+        study = optuna.create_study(direction="maximize", sampler=sampler)
+        study.optimize(lambda t: self._objective(t, X, y, cv),
+                       n_trials=n_trials, show_progress_bar=False)
         print(f"Best CV AUC: {study.best_value:.4f}")
         print(f"Best params: {study.best_params}")
-        return study.best_params
+        return study.best_params, float(study.best_value)
 
-    # ── Main training entry point ────────────────────────────────────
-    def train(self, X, y, feature_cols, n_tune_trials: int = 50):
-        """
-        Full pipeline: Optuna tune → train final model → evaluate on holdout.
-        Splits data chronologically using TEST_SIZE.
+    # ── Fitting ──────────────────────────────────────────────────────
+    def fit(self, X, y, params: dict, feature_cols: list[str]):
+        """Fit the final model with given (tuned) params."""
+        self.feature_cols = list(feature_cols)
+        self.model = xgb.XGBClassifier(**params, **base_params(y))
+        self.model.fit(X[self.feature_cols], y, verbose=False)
+        return self
 
-        Args:
-            X:              Feature matrix (pd.DataFrame or np.ndarray)
-            y:              Target vector
-            feature_cols:   List of feature column names
-            n_tune_trials:  Number of Optuna trials (default 50)
-
-        Returns:
-            float: Test accuracy
-        """
-        self.feature_cols = feature_cols
-
-        # Chronological train / test split
-        split_idx = int(len(X) * (1 - TEST_SIZE))
-        X_train, X_test = X.iloc[:split_idx], X.iloc[split_idx:]
-        y_train, y_test = y.iloc[:split_idx], y.iloc[split_idx:]
-
-        return self._run_training(X_train, y_train, X_test, y_test,
-                                  n_tune_trials)
+    def evaluate(self, X, y, threshold: float = CONFIDENCE_THRESHOLD, verbose: bool = True) -> dict:
+        """Out-of-sample classification metrics (see models/evaluation.py)."""
+        prob = self.predict_proba(X)
+        metrics = classification_metrics(y, prob, threshold=threshold)
+        if verbose:
+            print(format_classification_metrics(metrics))
+        return metrics
 
     def train_with_split(self, X_train, y_train, X_test, y_test,
-                         feature_cols, n_tune_trials: int = 50):
+                         feature_cols, n_tune_trials: int = 50) -> dict:
         """
-        Like train(), but caller provides the pre-split train/test data.
-
-        Use this when different datasets serve as training vs. test sets
-        (e.g. all symbols for training, part of BTC/USD 15m for test).
+        Tune on the training period only, fit, and evaluate on the hold-out.
+        Returns a dict with test metrics, best params and CV AUC.
         """
-        self.feature_cols = feature_cols
-        return self._run_training(X_train, y_train, X_test, y_test,
-                                  n_tune_trials)
-
-    # ── Shared training logic ────────────────────────────────────────
-    def _run_training(self, X_train, y_train, X_test, y_test,
-                      n_tune_trials: int = 50):
-        """Internal: Optuna tune → final train → evaluate."""
-
-        print(f"Training set size: {len(X_train)}")
-        print(f"Test set size:     {len(X_test)}")
-        print(f"Target -> Accuracy >= {TARGET_ACCURACY:.0%}, "
-              f"Sharpe >= {TARGET_SHARPE}, Max DD <= {TARGET_MAX_DRAWDOWN:.0%}")
-
-        # ── Optuna hyperparameter search on training data only ─────
-        best_params = self.tune(X_train, y_train, n_trials=n_tune_trials)
-
-        # ── Train final model on full training set ─────────────────
-        print("\nTraining final model with best params …")
-        # Fix #4 — class-balance weight for final model too
-        pos_count = int((y_train == 1).sum())
-        neg_count = int((y_train == 0).sum())
-        scale_weight = neg_count / pos_count if pos_count > 0 else 1.0
-
-        best_params.update({
-            "scale_pos_weight": scale_weight,
-            "objective":    "binary:logistic",
-            "eval_metric":  "auc",
-            "random_state":  RANDOM_STATE,
-            "verbosity":     0,
-        })
-        self.model = xgb.XGBClassifier(**best_params)
-        self.model.fit(X_train, y_train)
-
-        # ── Evaluate on held-out test set ──────────────────────────
-        y_pred = self.model.predict(X_test)
-        y_prob = self.model.predict_proba(X_test)[:, 1]
-
-        accuracy = accuracy_score(y_test, y_pred)
-        auc      = roc_auc_score(y_test, y_prob)
-        f1       = f1_score(y_test, y_pred)
-
-        acc_status = "MET" if accuracy >= TARGET_ACCURACY else "MISSED"
-        print(f"\nTest Accuracy: {accuracy:.4f}  ({acc_status} target {TARGET_ACCURACY})")
-        print(f"Test AUC:      {auc:.4f}")
-        print(f"Test F1:       {f1:.4f}")
-        print("\nClassification Report:")
-        print(classification_report(y_test, y_pred))
-        print("Confusion Matrix:")
-        print(confusion_matrix(y_test, y_pred))
-
-        return accuracy
+        print(f"Training rows: {len(X_train):,}   Test rows: {len(X_test):,}")
+        best_params, cv_auc = self.tune(X_train[feature_cols], y_train, n_trials=n_tune_trials)
+        self.fit(X_train, y_train, best_params, feature_cols)
+        print("\nHold-out evaluation:")
+        test_metrics = self.evaluate(X_test, y_test)
+        return {"best_params": best_params, "cv_auc": cv_auc, "test": test_metrics}
 
     # ── Prediction ───────────────────────────────────────────────────
     def predict(self, X):
@@ -218,27 +183,30 @@ class ModelTrainer:
         """
         if self.model is None:
             raise ValueError("Model not trained yet. Call train() first.")
+        if self.feature_cols is not None and isinstance(X, pd.DataFrame):
+            X = X[self.feature_cols]
         return self.model.predict_proba(X)
 
     def predict_proba(self, X):
         """Return probability of the positive class (1-d array)."""
-        if self.model is None:
-            raise ValueError("Model not trained yet. Call train() first.")
-        if self.feature_cols is not None and isinstance(X, pd.DataFrame):
-            X = X[self.feature_cols]
-        return self.model.predict_proba(X)[:, 1]
+        return self.predict(X)[:, 1]
 
     # ── Persistence ──────────────────────────────────────────────────
-    def save(self):
-        """Save trained model + feature list to disk."""
+    def save(self, metadata: dict | None = None):
+        """Save trained model + feature list + training metadata to disk."""
         if self.model is None:
             raise ValueError("Model not trained yet.")
+        if metadata is not None:
+            self.metadata = metadata
+        self.metadata.setdefault("saved_at", datetime.now(timezone.utc).isoformat())
+        self.metadata.setdefault("xgboost_version", xgb.__version__)
 
         os.makedirs(os.path.dirname(self.model_path), exist_ok=True)
         with open(self.model_path, 'wb') as f:
             pickle.dump({
                 'model': self.model,
                 'feature_cols': self.feature_cols,
+                'metadata': self.metadata,
             }, f)
         print(f"Model saved to {self.model_path}")
 
@@ -247,8 +215,9 @@ class ModelTrainer:
         try:
             with open(self.model_path, 'rb') as f:
                 data = pickle.load(f)
-                self.model = data['model']
-                self.feature_cols = data['feature_cols']
+            self.model = data['model']
+            self.feature_cols = data['feature_cols']
+            self.metadata = data.get('metadata', {})
             print(f"Model loaded from {self.model_path}")
             return True
         except FileNotFoundError:
@@ -256,28 +225,19 @@ class ModelTrainer:
             return False
 
     # ── Feature importance ────────────────────────────────────────────
-    def get_feature_importance(self, top_n: int = 10):
-        """
-        Return top-N features by importance.
-
-        Returns:
-            dict: {feature_name: importance_score}
-        """
+    def get_feature_importance(self, top_n: int = 10, importance_type: str = "gain"):
+        """Return top-N features by importance (gain by default)."""
         if self.model is None:
             raise ValueError("Model not trained yet.")
-
-        importance = self.model.feature_importances_
-        if self.feature_cols:
-            pairs = list(zip(self.feature_cols, importance))
-        else:
-            pairs = [(f"f{i}", v) for i, v in enumerate(importance)]
-
+        scores = self.model.get_booster().get_score(importance_type=importance_type)
+        cols = self.feature_cols or list(scores)
+        pairs = [(c, float(scores.get(c, 0.0))) for c in cols]
+        total = sum(v for _, v in pairs) or 1.0
+        pairs = [(c, v / total) for c, v in pairs]
         pairs.sort(key=lambda x: x[1], reverse=True)
         return dict(pairs[:top_n])
 
     def feature_importance_df(self, top_n: int = 20) -> pd.DataFrame:
         """Return top-N features as a DataFrame (useful for plotting)."""
         imp = self.get_feature_importance(top_n)
-        return pd.DataFrame(
-            list(imp.items()), columns=["feature", "importance"]
-        ).sort_values("importance", ascending=False)
+        return pd.DataFrame(list(imp.items()), columns=["feature", "importance"])

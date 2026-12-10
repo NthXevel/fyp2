@@ -7,8 +7,11 @@ scikit-learn>=1.3.0
 python-dotenv>=1.0.0
 requests>=2.31.0
 streamlit>=1.30.0
+streamlit_autorefresh
 plotly>=5.18.0
 optuna>=3.4.0
 SQLAlchemy>=2.0.25
 psycopg2-binary>=2.9.9
-streamlit_autorefresh
+pyarrow>=14.0.0
+matplotlib>=3.8.0
+psutil>=5.9.0

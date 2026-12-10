@@ -1,3 +1,1 @@
-from utils.data_fetcher import DataFetcher
-
-__all__ = ['DataFetcher']
+"""Shared utilities: data fetching (Yahoo, Alpaca, Binance) and PostgreSQL helpers."""

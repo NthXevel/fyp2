@@ -23,29 +23,34 @@ def _python_exe() -> str:
     return sys.executable
 
 
+def _is_bot_process(pid: int) -> bool:
+    """
+    True only if `pid` is alive AND is our run_bot.py process.
+
+    PIDs get reused by the OS, so a stale PID file could otherwise point at
+    an unrelated program — and "Stop Bot" would force-kill it.
+    """
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover - psutil is in requirements.txt
+        return False
+    try:
+        proc = psutil.Process(pid)
+        return proc.is_running() and any("run_bot.py" in part for part in proc.cmdline())
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+        return False
+
+
 def is_running() -> bool:
     """Return True if the trading bot process is still alive."""
     pid = _read_pid()
     if pid is None:
         return False
-    try:
-        # On Windows, signal 0 doesn't exist, so use os.kill differently
-        if sys.platform == "win32":
-            import ctypes
-            kernel32 = ctypes.windll.kernel32
-            SYNCHRONIZE = 0x00100000
-            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
-            if handle:
-                kernel32.CloseHandle(handle)
-                return True
-            return False
-        else:
-            os.kill(pid, 0)
-            return True
-    except (OSError, ProcessLookupError):
-        # Process no longer exists — clean up stale PID file
-        _remove_pid()
-        return False
+    if _is_bot_process(pid):
+        return True
+    # Process gone or PID reused by something else — clean up stale PID file
+    _remove_pid()
+    return False
 
 
 def start() -> tuple[bool, str]:
@@ -94,6 +99,9 @@ def stop() -> tuple[bool, str]:
     pid = _read_pid()
     if pid is None:
         return False, "No trading bot is running."
+    if not _is_bot_process(pid):
+        _remove_pid()
+        return False, "No trading bot is running (removed a stale PID file)."
 
     try:
         if sys.platform == "win32":
