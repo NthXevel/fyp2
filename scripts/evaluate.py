@@ -62,6 +62,7 @@ from strategies.baselines import buy_and_hold, trend_filter_only, ema_crossover,
 from backtesting.engine import BacktestEngine
 
 REPORTS = "reports"
+OOS_PATH = "data/oos_predictions_btc_15m.parquet"   # walk-forward out-of-sample prob_up for BTC
 RANDOM_SEEDS = 20
 COST_LEVELS = {
     "gross (no costs)":        dict(transaction_cost=0.0, slippage_bps=0.0, spread_bps=0.0),
@@ -253,6 +254,9 @@ def main():
 
     # 2) Stitched out-of-sample period (every bar predicted by a model that never saw it)
     oos = pd.concat(oos_parts)
+    # Saved for follow-up experiments (e.g. scripts/experiment_vol_target.py); git-ignored
+    os.makedirs("data", exist_ok=True)
+    oos.to_parquet(OOS_PATH)
     btc_all = panel[panel["symbol"] == btc].loc[oos.index]
     stitched, stitched_curves = {}, {}
     for cost_name, cost in COST_LEVELS.items():

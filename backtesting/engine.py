@@ -50,6 +50,7 @@ class BacktestEngine:
         spread_bps=SPREAD_BPS,
         periods_per_year=BARS_PER_YEAR,
         min_hold_bars=MIN_HOLD_BARS,
+        max_hold_bars=None,
     ):
         self.initial_capital = initial_capital
         self.transaction_cost = transaction_cost
@@ -62,6 +63,7 @@ class BacktestEngine:
         self.spread_bps = spread_bps
         self.periods_per_year = periods_per_year
         self.min_hold_bars = min_hold_bars
+        self.max_hold_bars = max_hold_bars  # None disables the time exit
         self._last_run_id = None
 
     # ── Execution prices ─────────────────────────────────────────────
@@ -86,6 +88,8 @@ class BacktestEngine:
         entry_signals,
         exit_signals,
         confidence=None,
+        stop_pct=None,
+        take_pct=None,
         symbol="BTC/USD",
         run_id=None,
         persist=False,
@@ -99,6 +103,9 @@ class BacktestEngine:
             exit_signals:   bool per bar — close the position at the NEXT bar's open
                             (ignored until the position is min_hold_bars old).
             confidence:     optional per-bar probability used for position sizing.
+            stop_pct / take_pct: optional per-bar stop-loss / take-profit distances
+                            (fractions of the entry price) fixed at entry from the
+                            signal bar; override the engine-wide stop_loss / take_profit.
 
         Returns:
             (results, trade_log): per-bar portfolio values and the fills.
@@ -107,6 +114,9 @@ class BacktestEngine:
         entry = np.asarray(entry_signals, dtype=bool)
         exit_ = np.asarray(exit_signals, dtype=bool)
         conf = None if confidence is None else np.asarray(confidence, dtype=float)
+        sl_arr = None if stop_pct is None else np.asarray(stop_pct, dtype=float)
+        tp_arr = None if take_pct is None else np.asarray(take_pct, dtype=float)
+        trade_sl, trade_tp = self.stop_loss, self.take_profit
         if len(entry) != n or len(exit_) != n or (conf is not None and len(conf) != n):
             raise ValueError("test_df and all signal arrays must have the same length")
 
@@ -124,7 +134,7 @@ class BacktestEngine:
         entry_cost = 0.0
         entry_date = None
         bars_held = 0
-        pending = None            # ("buy", confidence) or ("sell", reason)
+        pending = None            # ("buy", (confidence, sl, tp)) or ("sell", reason)
         values = np.empty(n)
         in_market = np.zeros(n, dtype=bool)
         trades: list[dict] = []
@@ -151,8 +161,9 @@ class BacktestEngine:
             if pending is not None:
                 side, payload = pending
                 if side == "buy" and shares == 0:
+                    order_conf, trade_sl, trade_tp = payload
                     price = opens[i] * (1.0 + impact)
-                    dollars = self._position_dollars(capital, payload)
+                    dollars = self._position_dollars(capital, order_conf)
                     qty = dollars / (price * (1.0 + fee))
                     if qty > 0:
                         cost = qty * price * (1.0 + fee)
@@ -166,11 +177,11 @@ class BacktestEngine:
 
             # 2) Intrabar stop-loss / take-profit (stop-loss checked first)
             if shares > 0:
-                if self.stop_loss is not None and lows[i] <= entry_price * (1.0 - self.stop_loss):
-                    level = min(entry_price * (1.0 - self.stop_loss), opens[i])  # gap-down fills at the open
+                if trade_sl is not None and lows[i] <= entry_price * (1.0 - trade_sl):
+                    level = min(entry_price * (1.0 - trade_sl), opens[i])  # gap-down fills at the open
                     close_position(i, level * (1.0 - impact), "SL")
-                elif self.take_profit is not None and highs[i] >= entry_price * (1.0 + self.take_profit):
-                    level = entry_price * (1.0 + self.take_profit)
+                elif trade_tp is not None and highs[i] >= entry_price * (1.0 + trade_tp):
+                    level = entry_price * (1.0 + trade_tp)
                     close_position(i, level * (1.0 - impact), "TP")
 
             # 3) Mark to market at the close
@@ -182,7 +193,13 @@ class BacktestEngine:
             # 4) Decide at the close, execute at the next open
             if i < n - 1:
                 if shares == 0 and entry[i]:
-                    pending = ("buy", None if conf is None else conf[i])
+                    pending = ("buy", (
+                        None if conf is None else conf[i],
+                        self.stop_loss if sl_arr is None else sl_arr[i],
+                        self.take_profit if tp_arr is None else tp_arr[i],
+                    ))
+                elif shares > 0 and self.max_hold_bars is not None and bars_held >= self.max_hold_bars:
+                    pending = ("sell", "TIME")
                 elif shares > 0 and bars_held >= self.min_hold_bars and exit_[i]:
                     pending = ("sell", "SIGNAL")
 

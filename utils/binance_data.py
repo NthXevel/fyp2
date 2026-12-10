@@ -57,7 +57,9 @@ def parse_kline_csv(raw: bytes | str) -> pd.DataFrame:
     df["open_time"] = pd.to_numeric(df["open_time"], errors="coerce")
     df = df.dropna(subset=["open_time"])
     out = df[OHLCV].apply(pd.to_numeric, errors="coerce")
-    out["trades"] = pd.to_numeric(df["trades"], errors="coerce")
+    # Order-flow columns: how much volume came from aggressive (taker) buyers
+    for col in ("trades", "quote_volume", "taker_buy_base"):
+        out[col] = pd.to_numeric(df[col], errors="coerce")
     out.index = _to_datetime_utc(df["open_time"])
     return out
 
@@ -173,9 +175,9 @@ def fill_missing_bars(df: pd.DataFrame, interval: str = "15m") -> tuple[pd.DataF
     prev_close = out["close"].ffill()
     for col in ("open", "high", "low", "close"):
         out[col] = out[col].fillna(prev_close)
-    out["volume"] = out["volume"].fillna(0.0)
-    if "trades" in out.columns:
-        out["trades"] = out["trades"].fillna(0)
+    for col in ("volume", "trades", "quote_volume", "taker_buy_base"):
+        if col in out.columns:
+            out[col] = out[col].fillna(0.0)
     return out, missing
 
 

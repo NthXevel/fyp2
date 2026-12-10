@@ -47,6 +47,16 @@ $39.0 k of the $47.5 k loss was fees. The saved model is then refitted on all da
 Every number above is reproducible: `python -m scripts.download_data && python -m scripts.evaluate` (two runs gave
 identical results).
 
+### Follow-up experiments
+
+Each experiment is pre-registered (design and success criteria written down before running), with 2026 kept as a
+final hold-out — see [`reports/experiments/EXPERIMENTS.md`](reports/experiments/EXPERIMENTS.md).
+
+| Experiment | Idea | Result |
+|---|---|---|
+| **A** — volatility-targeted buy & hold | Use the model's volatility skill to hold less BTC when risk is high | ❌ Sharpe 0.60 vs 0.67 buy & hold; the rule barely de-risked (avg. exposure 96 %) |
+| **B** — 4h triple-barrier direction model | Symmetric, volatility-scaled label + order-flow features, 24 h horizon | ❌ Volatility shortcut removed (vol-only AUC 0.48) and a small real direction signal found (AUC 0.536; +126 % before costs vs +5.5 % random), but far too small to cover fees (−99.6 % after costs) |
+
 ---
 
 ## How it works
@@ -127,7 +137,8 @@ fyp2/
 ├── strategies/
 │   ├── feature_engineering.py      # 9 stationary features, label, drop_incomplete_bar
 │   ├── signal_generator.py         # Shared BUY/SELL rules + position sizing + SL/TP
-│   └── baselines.py                # Buy & hold, trend filter only, EMA crossover, random timing
+│   ├── baselines.py                # Buy & hold, trend filter only, EMA crossover, random timing
+│   └── triple_barrier.py           # 4h features + triple-barrier labels (experiment B)
 ├── models/
 │   ├── pipeline.py                 # load_history → build_panel → time_split
 │   ├── trainer.py                  # Time-aware WalkForwardCV, Optuna tuning, save/load with metadata
@@ -135,12 +146,16 @@ fyp2/
 │   ├── predictor.py                # Convenience wrapper for live predictions
 │   ├── db_models.py                # SQLAlchemy ORM tables
 │   └── saved/xgboost_model.pkl     # Model used by the bot/dashboard (+ training metadata)
-├── backtesting/engine.py           # Event-driven backtest: next-bar fills, costs, SL/TP, metrics
+├── backtesting/
+│   ├── engine.py                   # Event-driven backtest: next-bar fills, costs, SL/TP, time exits
+│   └── weights.py                  # Exposure-based backtest + block-bootstrap Sharpe tests
 ├── execution/alpaca_executor.py    # Alpaca order management (paper by default)
 ├── monitoring/                     # Streamlit dashboard, bot process manager, trade logger
 ├── scripts/
 │   ├── download_data.py            # Binance history → data/binance/*.parquet (or Yahoo → PostgreSQL)
 │   ├── evaluate.py                 # Yearly walk-forward research evaluation → reports/
+│   ├── experiment_vol_target.py    # Experiment A (volatility-targeted buy & hold)
+│   ├── experiment_triple_barrier.py # Experiment B (4h triple-barrier model)
 │   ├── train.py                    # Train + hold-out test + refit the production model
 │   ├── run_bot.py                  # Live paper-trading loop
 │   └── accumulate_data.py          # Append recent Yahoo bars to PostgreSQL
