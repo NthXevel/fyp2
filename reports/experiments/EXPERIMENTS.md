@@ -170,3 +170,53 @@ turbulent periods; a minimum holding period keeps costs low.
 **Success criteria (dev 2021–2025):** (1) A′1 Sharpe above constant exposure with the 90 % block-bootstrap
 CI of the difference above 0; (2) A′1 max drawdown at least 10 percentage points smaller than buy & hold.
 Secondary: A′2 − A′1 Sharpe difference with CI above 0 would mean the model adds value.
+
+---
+
+# Results for B′ and A′ (added after running; designs above unchanged)
+
+Code changes made for these runs (generalising the barrier code, a minimum-hold option in the weights
+backtest) were checked to reproduce experiments A and B exactly (max difference 0.0).
+
+## B′ — result: ❌ failed all 3 criteria  ([full report](Bp_daily_barrier.md))
+
+- **Main model (logistic regression) has no directional skill on daily bars:** BTC AUC 0.452, 0.435, 0.550,
+  0.621, 0.452 → mean **0.502**. After taker costs −47.8 % (Sharpe −0.28) vs buy & hold +187 % (0.66);
+  Sharpe difference vs buy & hold −0.93 (90 % CI −1.54 to −0.28).
+- **Costs are no longer the problem:** 93 trades in 5 years; barriers ≈ ±9.5 %, round-trip cost ≈ 0.6 %.
+  Gross result was already only −12.2 %.
+- **Secondary model (XGBoost) did better, but this is NOT a confirmed result:** +34.2 % after taker costs
+  (Sharpe 0.35, max DD −41.8 %; +127.9 % gross vs +14.8 % for random entries) — still well below buy & hold's
+  Sharpe 0.66. It was the secondary model, it is being singled out *after* seeing the results, and it rests on
+  only 95 trades. In the 2026 hold-out it lost −9.2 % vs buy & hold −41.4 % and random −19.3 %, mostly by
+  being out of the market (24 % exposure) during a falling year.
+- **Small samples:** only 155–233 resolved BTC events per year, so a single year's AUC has a standard error of
+  roughly ±0.04; the large year-to-year swings (and the swinging "volatility only" AUC) are mostly noise and regime.
+
+## A′ — result: ❌ failed all 3 criteria  ([full report](Ap_vol_target.md))
+
+| dev 2021–2025, after costs | Return | Sharpe | Max DD | Avg exposure | Rebalances |
+|---|---:|---:|---:|---:|---:|
+| A′1 40 % target, trailing vol | +114.2 % | 0.58 | −66.9 % | 75 % | 80 |
+| A′2 40 % target, model forecast | +167.8 % | 0.69 | −62.2 % | 74 % | 83 |
+| Buy & hold | +202.1 % | 0.67 | −76.6 % | 100 % | 1 |
+| Constant exposure (control) | +151.5 % | 0.63 | −67.0 % | 81 % | 1 |
+
+- The fixed target worked mechanically: volatility came down to exactly 40 % and exposure averaged 75 %.
+- But A′1's Sharpe was *not* better than simply holding less (−0.05, CI −0.29 to +0.19), and its drawdown was
+  9.7 pp smaller than buy & hold — just short of the 10 pp criterion.
+- **The model-based forecast (A′2) was the best risk-adjusted strategy of all experiments** (Sharpe 0.69,
+  drawdown 14 pp smaller than buy & hold), and beat trailing volatility by +0.11 Sharpe — but the 90 % CI
+  (−0.01 to +0.23) includes zero, and in the 2026 hold-out the edge vanished (+0.01).
+- **Disclosure:** the constant-exposure control used the same 20 % band / 7-day rule, so it drifted from 75 % to
+  an average of 81 % exposure. Sharpe is roughly unaffected by a constant scaling of exposure, so the Sharpe
+  comparison stands, but its return and drawdown are slightly higher than a strict 75 % control would give.
+
+## Overall conclusion after five experiments (E0, A, B, B′, A′)
+
+None met its pre-registered criteria. The consistent picture: price/volume indicators carry a weak, unstable
+directional signal for BTC; at 15m–4h it is destroyed by costs, and at daily frequency the main model finds
+nothing. The model's genuine skill is volatility forecasting, which gave a promising but statistically
+inconclusive improvement in risk-adjusted returns (A′2). Two secondary observations — daily XGBoost (B′) and
+model-based volatility targeting (A′2) — were selected after seeing results, so they can only be confirmed on
+data that did not exist when they were chosen: forward (paper) trading from 2027 onward.

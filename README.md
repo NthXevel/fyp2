@@ -56,6 +56,13 @@ final hold-out — see [`reports/experiments/EXPERIMENTS.md`](reports/experiment
 |---|---|---|
 | **A** — volatility-targeted buy & hold | Use the model's volatility skill to hold less BTC when risk is high | ❌ Sharpe 0.60 vs 0.67 buy & hold; the rule barely de-risked (avg. exposure 96 %) |
 | **B** — 4h triple-barrier direction model | Symmetric, volatility-scaled label + order-flow features, 24 h horizon | ❌ Volatility shortcut removed (vol-only AUC 0.48) and a small real direction signal found (AUC 0.536; +126 % before costs vs +5.5 % random), but far too small to cover fees (−99.6 % after costs) |
+| **B′** — daily, low-frequency direction model | 10-day horizon, ±9.5 % barriers, only top-20 % signals (93 trades in 5 years) | ❌ Costs no longer dominate, but the main model (logistic regression) has no daily direction skill (AUC 0.502). *Unconfirmed:* the secondary XGBoost made +34 % after costs (Sharpe 0.35, still below buy & hold's 0.66) |
+| **A′** — fixed 40 % volatility target | Real volatility target, rebalance only on ≥ 20 pp changes, ≥ 7 days apart | ❌ Not better than simply holding less BTC (Sharpe 0.58 vs 0.63). *Unconfirmed:* the model-based forecast version had the best risk-adjusted result (Sharpe 0.69 vs 0.67, drawdown −62 % vs −77 %), but its edge is not statistically significant |
+
+**Overall:** none of the five experiments met its pre-registered criteria. Price/volume indicators carry a weak,
+unstable directional signal for BTC that costs destroy at 15m–4h and the main model cannot find at daily frequency;
+the model's real skill is volatility forecasting, which gives a promising but inconclusive risk improvement. The two
+unconfirmed observations can only be tested on new data, e.g. forward paper trading from 2027.
 
 ---
 
@@ -138,7 +145,7 @@ fyp2/
 │   ├── feature_engineering.py      # 9 stationary features, label, drop_incomplete_bar
 │   ├── signal_generator.py         # Shared BUY/SELL rules + position sizing + SL/TP
 │   ├── baselines.py                # Buy & hold, trend filter only, EMA crossover, random timing
-│   └── triple_barrier.py           # 4h features + triple-barrier labels (experiment B)
+│   └── triple_barrier.py           # 4h/daily features + triple-barrier labels (experiments B, B′)
 ├── models/
 │   ├── pipeline.py                 # load_history → build_panel → time_split
 │   ├── trainer.py                  # Time-aware WalkForwardCV, Optuna tuning, save/load with metadata
@@ -156,6 +163,8 @@ fyp2/
 │   ├── evaluate.py                 # Yearly walk-forward research evaluation → reports/
 │   ├── experiment_vol_target.py    # Experiment A (volatility-targeted buy & hold)
 │   ├── experiment_triple_barrier.py # Experiment B (4h triple-barrier model)
+│   ├── experiment_daily_barrier.py # Experiment B′ (daily, low-frequency model)
+│   ├── experiment_vol_target_v2.py # Experiment A′ (fixed 40 % volatility target)
 │   ├── train.py                    # Train + hold-out test + refit the production model
 │   ├── run_bot.py                  # Live paper-trading loop
 │   └── accumulate_data.py          # Append recent Yahoo bars to PostgreSQL

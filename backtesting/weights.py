@@ -16,13 +16,14 @@ import pandas as pd
 
 
 def run_weights(returns: pd.Series, target: pd.Series, cost_per_side: float,
-                band: float = 0.0) -> pd.DataFrame:
+                band: float = 0.0, min_hold: int = 0) -> pd.DataFrame:
     """
     Args:
         returns: per-period asset returns (e.g. daily close-to-close).
         target:  desired exposure for each period, same index, in [0, 1].
         cost_per_side: fee + slippage as a fraction of traded notional.
         band:    minimum |target - current| that triggers a rebalance.
+        min_hold: minimum number of periods between two rebalances (first trade exempt).
 
     Returns DataFrame with columns: equity, weight (held during the period),
     traded (notional / equity), cost.
@@ -36,12 +37,15 @@ def run_weights(returns: pd.Series, target: pd.Series, cost_per_side: float,
     costs = np.zeros(n)
 
     eq, w = 1.0, 0.0                     # start in cash
+    last_trade = -10**9
     for i in range(n):
         if np.isnan(t[i]):
             want = w
         else:
             want = t[i]
-        if abs(want - w) >= band or (i == 0 and want != w):
+        first = i == 0 and want != w
+        if first or (abs(want - w) >= band and want != w and i - last_trade >= min_hold):
+            last_trade = i
             trade = abs(want - w)
             costs[i] = trade * cost_per_side
             eq *= 1.0 - costs[i]

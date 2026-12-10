@@ -104,3 +104,42 @@ def test_engine_time_exit_and_per_trade_barriers():
     # a tight per-trade take-profit fires before the time exit
     _, trades = eng.run(df, entry, np.zeros(n, bool), stop_pct=np.full(n, 0.10), take_pct=np.full(n, 0.004))
     assert trades.iloc[0]["reason"] == "TP"
+
+
+# ── B′ / A′ ──────────────────────────────────────────────────────────
+
+def test_weights_min_hold_blocks_rebalances():
+    r = pd.Series([0.0] * 6)
+    res = run_weights(r, pd.Series([1.0, 0.5, 1.0, 0.5, 1.0, 0.5]), cost_per_side=0.0, band=0.2, min_hold=3)
+    assert res["traded"].gt(0).tolist() == [True, False, False, True, False, False]
+
+
+def test_vol_forecast_uses_only_past():
+    from scripts.experiment_vol_target_v2 import ols_forecast
+    rng = np.random.default_rng(1)
+    t = pd.Series(np.log(rng.uniform(0.3, 1.0, 300)))
+    p = pd.Series(np.log(rng.uniform(0.05, 0.3, 300)))
+    f1 = ols_forecast(t, p)
+    t2 = t.copy(); t2.iloc[200:] = 5.0                       # change the future
+    f2 = ols_forecast(t2, p)
+    assert np.allclose(f1.iloc[:200], f2.iloc[:200])
+
+
+def test_daily_entry_threshold_uses_only_past():
+    from scripts.experiment_daily_barrier import entry_signal
+    p = pd.Series(np.random.default_rng(2).uniform(0, 1, 500))
+    e1 = entry_signal(p)
+    p2 = p.copy(); p2.iloc[300:] = 0.0
+    e2 = entry_signal(p2)
+    assert (e1[:300] == e2[:300]).all()
+    assert not e1[:60].any()                                   # warm-up: no trades
+
+
+def test_daily_panel_labels_and_features():
+    from strategies.triple_barrier import build_panel, FEATURES_1D
+    df15 = make_ohlcv(96 * 120, seed=7)
+    df15["taker_buy_base"] = df15["volume"] * 0.5
+    panel = build_panel({"BTC/USD": df15}, "1D")
+    assert list(panel[FEATURES_1D].columns) == FEATURES_1D and len(FEATURES_1D) == 15
+    assert set(panel["outcome"].unique()) <= {"up", "down", "timeout", "ambiguous", "unknown"}
+    assert (panel["outcome"].iloc[-10:] == "unknown").all()      # last 10 days: future not known
