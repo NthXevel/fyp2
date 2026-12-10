@@ -20,7 +20,7 @@ Outputs go to reports/ (CSV tables, PNG figures and RESULTS.md).
 
 Usage:
     python -m scripts.download_data          # once
-    python -m scripts.evaluate               # ~20-40 min on a laptop
+    python -m scripts.evaluate               # ~3 min on a 20-core CPU, longer on a laptop
     python -m scripts.evaluate --first-year 2022 --trials 20
 """
 from __future__ import annotations
@@ -254,13 +254,11 @@ def main():
     # 2) Stitched out-of-sample period (every bar predicted by a model that never saw it)
     oos = pd.concat(oos_parts)
     btc_all = panel[panel["symbol"] == btc].loc[oos.index]
-    stitched = {}
-    stitched_curves = {}
+    stitched, stitched_curves = {}, {}
     for cost_name, cost in COST_LEVELS.items():
         suite, curves = strategy_suite(btc_all, oos["p_xgb"].to_numpy(), oos["p_lr"].to_numpy(), cost)
         stitched[cost_name] = suite
-        if cost_name == "0.25% fee + 6bps (Alpaca)":
-            stitched_curves = curves
+        stitched_curves[cost_name] = curves
 
     # ── Save tables ─────────────────────────────────────────────────
     cls = pd.DataFrame(cls_rows)
@@ -275,16 +273,23 @@ def main():
     # ── Figures ─────────────────────────────────────────────────────
     plt.rcParams.update({"figure.dpi": 130, "axes.spines.top": False, "axes.spines.right": False})
 
-    fig, ax = plt.subplots(figsize=(11, 5.5))
-    for name, curve in stitched_curves.items():
-        lw = 2.2 if name.startswith("XGBoost") else 1.3
-        ax.plot(curve.index, curve / curve.iloc[0], label=name, lw=lw)
-    ax.set_yscale("log")
-    ax.set_title(f"BTC out-of-sample equity {oos.index.min():%Y-%m} → {oos.index.max():%Y-%m} "
-                 f"(walk-forward, 0.25% fee + 6 bps per side)")
-    ax.set_ylabel("Growth of $1 (log scale)")
-    ax.axhline(1, color="grey", lw=0.8, ls="--")
-    ax.legend(frameon=False, fontsize=9)
+    colors = {"XGBoost (bot rules)": "#1f77b4", "Logistic regression (bot rules)": "#ff7f0e",
+              "Buy & hold": "#2ca02c", "Trend filter only (no model)": "#d62728",
+              "EMA 50/200 crossover": "#9467bd"}
+    floor = 0.01   # curves below 1 % of starting capital are clipped (they are ~wiped out)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.2), sharey=True)
+    for ax, cost_name in zip(axes, ["gross (no costs)", "0.25% fee + 6bps (Alpaca)"]):
+        for name, curve in stitched_curves[cost_name].items():
+            g = (curve / curve.iloc[0]).clip(lower=floor)
+            label = name + ("  (clipped at 1%)" if (curve / curve.iloc[0]).min() < floor else "")
+            ax.plot(g.index, g, label=label, color=colors.get(name),
+                    lw=2.4 if name.startswith("XGBoost") else 1.2)
+        ax.set_yscale("log")
+        ax.axhline(1, color="grey", lw=0.8, ls="--")
+        ax.set_title("Before costs" if cost_name.startswith("gross") else "After costs (0.25% fee + 6 bps per side)")
+        ax.legend(frameon=False, fontsize=8, loc="lower left")
+    axes[0].set_ylabel("Growth of $1 (log scale)")
+    fig.suptitle(f"BTC walk-forward out-of-sample equity, {oos.index.min():%Y-%m} → {oos.index.max():%Y-%m}")
     fig.tight_layout(); fig.savefig(f"{REPORTS}/oos_equity_curves.png"); plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(9, 4.5))
